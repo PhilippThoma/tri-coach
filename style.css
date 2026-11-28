@@ -71,6 +71,9 @@ button { font: inherit; }
 ol.steps { margin: 0; padding-left: 20px; display: grid; gap: 6px; }
 ul.why { margin: 0; padding-left: 18px; display: grid; gap: 4px; color: var(--muted); font-size: 14px; }
 .commute { font-size: 14px; border-top: 1px solid var(--line); padding-top: 10px; }
+.watch { display: grid; gap: 6px; }
+.watch .primary { margin-top: 0; }
+.primary:disabled { opacity: .6; cursor: default; }
 .addon { display: grid; gap: 6px; border-top: 1px solid var(--line); padding-top: 10px; font-size: 14px; }
 .addon-title { font-weight: 600; }
 .addon ul.steps { padding-left: 18px; gap: 2px; }

@@ -2,7 +2,7 @@
 "use strict";
 
 const API = "https://intervals.icu/api/v1";
-const KEYS = { settings: "tc-settings", acts: "tc-acts", well: "tc-well", synced: "tc-synced" };
+const KEYS = { settings: "tc-settings", acts: "tc-acts", well: "tc-well", events: "tc-events", synced: "tc-synced" };
 const REFETCH_DAYS = 14;
 const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 const SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -22,13 +22,15 @@ const defaults = () => ({
   commute: { noPowerFrom: "", kmMin: 0, kmMax: 0, keywords: ["commute", "work"] },
 });
 let cfg = Object.assign(defaults(), store.get(KEYS.settings, {}));
-let state = null, feel = "normal";
+let state = null, feel = "normal", currentPlan = null;
 const fixture = new URLSearchParams(location.search).has("fixture");
 
 // ---------- sync ----------
-async function api(path, params) {
+async function api(path, params, body) {
   const url = `${API}/athlete/${encodeURIComponent(cfg.athleteId || "0")}/${path}?${new URLSearchParams(params)}`;
-  const res = await fetch(url, { headers: { Authorization: "Basic " + btoa("API_KEY:" + cfg.apiKey.trim()) } });
+  const headers = { Authorization: "Basic " + btoa("API_KEY:" + cfg.apiKey.trim()) };
+  if (body) headers["Content-Type"] = "application/json";
+  const res = await fetch(url, { method: body ? "POST" : "GET", headers, body: body && JSON.stringify(body) });
   if (res.status === 401 || res.status === 403) throw new Error("intervals.icu did not accept the API key. Check it in Settings.");
   if (!res.ok) throw new Error(`intervals.icu answered with error ${res.status}. Try again later.`);
   return res.json();
@@ -70,7 +72,34 @@ async function sync(full = false) {
   merge(KEYS.acts, acts.map(compactActivity), "s");
   const well = await fetchRange("wellness", oldest, today);
   merge(KEYS.well, well.map(compactWellness), "id");
+  // Planned workouts of the last 6 weeks, so finished ones from the app are recognised as hard.
+  const events = await api("events", { oldest: shift(today, -42), newest: shift(today, 7), category: "WORKOUT" });
+  store.set(KEYS.events, events.map(compactEvent));
   store.set(KEYS.synced, new Date().toISOString());
+}
+
+// Puts the session into the intervals.icu calendar as a workout. One per day: sending again replaces it.
+async function sendToWatch() {
+  const plan = currentPlan, w = plan && watchWorkout(plan.session);
+  if (!w) return;
+  const btn = $("watchBtn");
+  btn.disabled = true; btn.textContent = "Sending…";
+  try {
+    const ev = await api("events", { upsertOnUid: true }, {
+      category: "WORKOUT", start_date_local: state.today + "T00:00:00", type: w.type, uid: "tricoach-" + state.today,
+      name: plan.session.title, description: w.text, moving_time: plan.session.minutes * 60,
+      tags: ["tricoach", plan.session.hard ? "tc-hard" : "tc-easy"],
+    });
+    const steps = ev.workout_doc && ev.workout_doc.steps ? ev.workout_doc.steps.length : 0;
+    store.set(KEYS.events, [...store.get(KEYS.events, []).filter(e => e.id !== ev.id), compactEvent(ev)]);
+    $("watchNote").textContent = steps
+      ? `Sent: “${ev.name}” is in your intervals.icu calendar for today. It reaches your watch through Garmin Connect.`
+      : "Sent, but intervals.icu could not read the steps. The session is in the calendar as a note only.";
+    btn.textContent = "Sent ✓";
+  } catch (e) {
+    $("watchNote").textContent = e.message === "Failed to fetch" ? "No connection. Try again when you're online." : e.message;
+    btn.textContent = "Send to watch"; btn.disabled = false;
+  }
 }
 
 async function refresh(full = false) {
@@ -88,7 +117,7 @@ async function refresh(full = false) {
 function compute() {
   const acts = store.get(KEYS.acts, []), well = store.get(KEYS.well, []);
   if (!acts.length || !cfg.race.date) { setStatus(cfg.race.date ? "No data yet. Tap sync." : "Add your race in Settings."); return; }
-  state = buildState(cfg, acts, well, todayIso());
+  state = buildState(cfg, acts, well, todayIso(), store.get(KEYS.events, []));
   renderHome();
   const synced = store.get(KEYS.synced);
   const mins = synced ? Math.round((Date.now() - new Date(synced)) / 6e4) : null;
@@ -171,6 +200,12 @@ function renderVerdict() {
   $("sWhy").replaceChildren(...why.map(li));
   $("sCommute").hidden = !plan.commute;
   $("sCommute").textContent = plan.commute ? "Commute: " + plan.commute : "";
+  currentPlan = plan;
+  const sent = store.get(KEYS.events, []).find(e => e.d === state.today && e.tags.includes("tricoach") && e.n === plan.session.title);
+  $("watchRow").hidden = !watchWorkout(plan.session);
+  $("watchBtn").disabled = !!sent;
+  $("watchBtn").textContent = sent ? "Sent ✓" : "Send to watch";
+  $("watchNote").textContent = sent ? "This session is in your intervals.icu calendar." : "";
   $("strength").hidden = !plan.strength;
   if (plan.strength) {
     $("strTitle").textContent = plan.strength.title;
@@ -237,6 +272,7 @@ document.querySelectorAll(".seg button").forEach(b => b.addEventListener("click"
 }));
 ["hrv", "rhr", "sleep", "sick", "noCommute"].forEach(id => $(id).addEventListener("input", onCheckin));
 $("syncBtn").addEventListener("click", () => refresh());
+$("watchBtn").addEventListener("click", sendToWatch);
 $("settingsBtn").addEventListener("click", () => openSettings());
 $("closeSettings").addEventListener("click", closeSettings);
 $("settingsForm").addEventListener("submit", saveSettings);

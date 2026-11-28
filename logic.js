@@ -32,7 +32,12 @@ const num = x => (typeof x === "number" && x > 0 ? x : null);
 function compactActivity(a) {
   return { id: a.id, s: a.start_date_local, t: a.type, n: a.name, mt: a.moving_time, et: a.elapsed_time, d: a.distance,
     l: a.icu_training_load, tr: a.trimp, i: a.icu_intensity, hr: a.average_heartrate, np: a.icu_weighted_avg_watts,
-    ap: a.icu_average_watts, c: a.commute, tn: a.trainer, ftp: a.icu_ftp, hs: hardSecs(a) };
+    ap: a.icu_average_watts, c: a.commute, tn: a.trainer, ftp: a.icu_ftp, hs: hardSecs(a), pe: a.paired_event_id };
+}
+
+// Planned workouts the app sent to intervals.icu carry the tag "tc-hard" or "tc-easy".
+function compactEvent(e) {
+  return { id: e.id, d: (e.start_date_local || "").slice(0, 10), n: e.name, tags: e.tags || [] };
 }
 
 // Seconds at threshold or above: heart-rate zones 4+ or power zones Z4+ (intervals.icu's zones).
@@ -41,7 +46,9 @@ function hardSecs(a) {
   const pw = (a.icu_zone_times || []).filter(z => ["Z4", "Z5", "Z6", "Z7"].includes(z.id)).reduce((t, z) => t + (z.secs || 0), 0);
   return Math.max(hr, pw);
 }
-const HARD_ZONE_SECS = 600; // 10+ min at threshold makes a session hard, whatever its average
+// 8+ min at threshold makes a session hard, whatever its average. Short reps (10×1 min) barely
+// reach 10 min because heart rate lags; a planned workout from the app is recognised by its tag anyway.
+const HARD_ZONE_SECS = 480;
 function compactWellness(w) {
   return { id: w.id, hrv: w.hrv, rhr: w.restingHR, ss: w.sleepSecs, sc: w.sleepScore };
 }
@@ -72,7 +79,7 @@ function dedupe(raw) {
   return kept;
 }
 
-function normalise(raw, cfg) {
+function normalise(raw, cfg, plannedHard = new Set()) {
   const acts = [];
   for (const a of dedupe(raw)) {
     if (!a.s || a.s.length < 13) continue;
@@ -85,6 +92,7 @@ function normalise(raw, cfg) {
       indoor: !!a.tn || (a.t || "").toLowerCase().includes("virtual"), name: a.n || "",
       dur, km: (num(a.d) || 0) / 1000, load: num(a.l) || num(a.tr) || dur * 0.6, intensity,
       hr: num(a.hr), power: num(a.np) || num(a.ap), commute: !!a.c, hardSecs: a.hs || 0,
+      plannedHard: a.pe != null && plannedHard.has(String(a.pe)),
     });
   }
   const c = cfg.commute, kw = c.keywords.map(k => k.toLowerCase());
@@ -105,7 +113,7 @@ function classify(acts) {
       const rate = a.load / (a.dur / 60);
       if (a.commute) a.kind = "commute";
       else if (a.dur >= LONG_MIN[sport]) a.kind = "long";
-      else if ((a.intensity && a.intensity >= 0.85) || (a.dur >= 20 && rate >= hardRate) || a.hardSecs >= HARD_ZONE_SECS) a.kind = "hard";
+      else if ((a.intensity && a.intensity >= 0.85) || (a.dur >= 20 && rate >= hardRate) || a.hardSecs >= HARD_ZONE_SECS || a.plannedHard) a.kind = "hard";
       else a.kind = "easy";
     }
   }
@@ -463,8 +471,9 @@ function adjustForNoCommute(plan, date) {
 }
 
 // Everything the screen needs, for today and tomorrow at every readiness level.
-function buildState(cfg, rawActs, rawWell, today) {
-  const acts = normalise(rawActs, cfg);
+function buildState(cfg, rawActs, rawWell, today, events = []) {
+  const plannedHard = new Set(events.filter(e => e.tags.includes("tc-hard")).map(e => String(e.id)));
+  const acts = normalise(rawActs, cfg, plannedHard);
   classify(acts);
   const wellness = wellnessMap(rawWell);
   const firstAct = acts.reduce((m, a) => (a.date < m ? a.date : m), today);
@@ -516,6 +525,43 @@ function readiness(inp, B, trend) {
   else if ((zh != null && zh <= -0.75) || (zr != null && zr >= 1) || (sleep != null && sleep < 6.5)
       || inp.feel === "tired" || (trend != null && trend <= -0.75 && zh != null && zh < 0)) level = "amber";
   return { level, sig, zh, zr };
+}
+
+// The session as an intervals.icu workout (its own text format), which intervals.icu sends on to
+// Garmin Connect and the watch. Bike targets in % of FTP, run targets in heart-rate zones.
+// Returns null for sessions that don't need a watch workout (rest, swims).
+function watchWorkout(s) {
+  const t = s.title, m = s.minutes;
+  const sets = /(\d+)×(\d+) min/.exec(t);
+  const block = (reps, on, target, off, offTarget) => `Main Set ${reps}x\n- ${on} ${target}\n- ${off} ${offTarget}`;
+  const bike = (main, warm = "- 15m ramp 50-75%", cool = "- 10m 50-55%") => ({ type: "Ride", text: `Warmup\n${warm}\n\n${main}\n\nCooldown\n${cool}` });
+  const run = (main, warm = "- 15m Z2 HR", cool = "- 10m Z2 HR") => ({ type: "Run", text: `Warmup\n${warm}\n\n${main}\n\nCooldown\n${cool}` });
+  if (s.sport === "bike") {
+    if (sets) {
+      const pct = t.startsWith("Sweet spot") ? "88-92%" : t.startsWith("Threshold") ? "96-100%" : "78-83%";
+      return bike(block(sets[1], `${sets[2]}m`, `${pct} 85-95rpm`, "5m", "50-55%"));
+    }
+    if (t === "VO2max intervals") return bike(block(5, "4m", "108-115%", "4m", "45-50%"), "- 20m ramp 50-75%");
+    if (t === "Strength-endurance ride") return bike(block(5, "6m", "80-85% 60-65rpm", "3m", "55% 90rpm"));
+    if (t === "Threshold blocks") return bike(block(3, "12m", "96-100%", "5m", "50-55%"));
+    if (t === "Race simulation") return bike("Race pace\n- 60m 78-83%");
+    if (/^(Endurance ride|Long ride|Shortened long ride)/.test(t)) return { type: "Ride", text: `- ${m}m 60-72%` };
+    if (t === "Recovery spin") return { type: "Ride", text: `- ${m}m 45-55% 90rpm` };
+    return null;
+  }
+  if (s.sport === "run") {
+    if (sets) {
+      const tempo = t.startsWith("Tempo");
+      return run(block(sets[1], `${sets[2]}m`, tempo ? "Z3 HR" : "Z4 HR", tempo ? "3m" : "2m", "Z1 HR"));
+    }
+    if (t === "Hill repeats") return run(block(8, "60s", "uphill hard", "2m", "jog down"));
+    if (t === "Fartlek") return run(block(10, "1m", "fast 5k pace", "1m", "easy jog"));
+    if (t === "2 km repeats") return run(block(4, "8m", "Z4 HR", "2m", "Z1 HR"));
+    if (t === "Progression run") return { type: "Run", text: "- 35m Z2 HR\n- 20m Z3 HR\n- 5m Z1 HR" };
+    if (/^(Easy run|Short easy run|Long run)/.test(t)) return { type: "Run", text: `- ${m}m Z2 HR` };
+    return null;
+  }
+  return null;
 }
 
 if (typeof module !== "undefined") module.exports = { buildState, readiness, adjustForNoCommute, compactActivity, compactWellness, isoOf, shift };
